@@ -5,10 +5,15 @@ Commands:
   check LEDGER.json                       validate; exit 1 on any error
   render LEDGER.json [-o aeo/losses.md]   check, then write the ranked action list
   queries RUN.jsonl [--question TEXT]     unique search queries from a stream-json run
+  command "QUESTION" [-o run1.jsonl]      print the read-only Claude Code command that captures one run
+  probe RUN.jsonl [RUN2 ...] --question TEXT [--own NAME] [--competitor NAME ...]
+                                          first search per run, brands the AI added, fetched URLs,
+                                          and whether you or your competitors appear in the searches
 """
 import argparse
 import json
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -190,13 +195,120 @@ def queries(text, question=""):
     return rows
 
 
+def _tool_calls(obj, name, key, found):
+    """Collect input[key] from tool_use blocks called `name`, in file order."""
+    if isinstance(obj, dict):
+        if obj.get("type") == "tool_use" and obj.get("name") == name and isinstance(obj.get("input"), dict):
+            v = obj["input"].get(key)
+            if isinstance(v, str):
+                found.append(v)
+        for v in obj.values():
+            _tool_calls(v, name, key, found)
+    elif isinstance(obj, list):
+        for v in obj:
+            _tool_calls(v, name, key, found)
+
+
+def _events(text):
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                yield json.loads(line)
+            except ValueError:
+                continue
+
+
+def run_summary(text, question=""):
+    """One run: searches in order (tool calls only), fetched URLs, added terms and brands."""
+    searches, fetches = [], []
+    for ev in _events(text):
+        _tool_calls(ev, "WebSearch", "query", searches)
+        _tool_calls(ev, "WebFetch", "url", fetches)
+    searches = list(dict.fromkeys(searches))
+    fetches = list(dict.fromkeys(fetches))
+    q_words = set(re.findall(r"[a-z0-9]+", question.lower()))
+    first = searches[0] if searches else None
+    added = []
+    if first and question:
+        added = [w for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9.+-]*", first) if w.lower() not in q_words]
+    brands = [w for w in added if w[0].isupper()]
+    return {"searched": bool(searches), "searches": searches, "fetches": fetches,
+            "first": first, "first_added": added, "first_brands": brands}
+
+
+def probe(texts, question="", own="", competitors=()):
+    """Across runs: how many searched, how often the first search added brands, who showed up."""
+    runs = [run_summary(t, question) for t in texts]
+    searched = [r for r in runs if r["searched"]]
+    tally = {}
+    for r in searched:
+        for b in dict.fromkeys(r["first_brands"]):
+            tally[b] = tally.get(b, 0) + 1
+
+    def seen_in(name):
+        n = name.lower()
+        return sum(1 for r in searched if any(n in s.lower() for s in r["searches"]))
+
+    return {
+        "runs": len(runs),
+        "runs_with_search": len(searched),
+        "first_search_added_brands": sum(1 for r in searched if r["first_brands"]),
+        "brand_tally": dict(sorted(tally.items(), key=lambda kv: -kv[1])),
+        "own_in_searches": seen_in(own) if own else None,
+        "competitors_in_searches": {c: seen_in(c) for c in competitors},
+        "fetches": list(dict.fromkeys(u for r in searched for u in r["fetches"])),
+        "per_run": runs,
+    }
+
+
+def capture_command(question, out=""):
+    """The read-only Claude Code command that records one run's searches."""
+    cmd = ["claude", "-p", question, "--output-format", "stream-json", "--verbose",
+           "--setting-sources", "project", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+           "--allowedTools", "WebSearch,WebFetch"]
+    line = " ".join(shlex.quote(c) for c in cmd)
+    return line + (f" > {shlex.quote(out)}" if out else "")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check"); c.add_argument("ledger")
     r = sub.add_parser("render"); r.add_argument("ledger"); r.add_argument("-o", "--out")
     q = sub.add_parser("queries"); q.add_argument("run"); q.add_argument("--question", default="")
+    m = sub.add_parser("command"); m.add_argument("question"); m.add_argument("-o", "--out", default="")
+    pr = sub.add_parser("probe"); pr.add_argument("runs", nargs="+"); pr.add_argument("--question", default="")
+    pr.add_argument("--own", default=""); pr.add_argument("--competitor", action="append", default=[])
     a = ap.parse_args(argv)
+    if a.cmd == "command":
+        print(capture_command(a.question, a.out))
+        return 0
+    if a.cmd == "probe":
+        try:
+            texts = [Path(r).read_text(encoding="utf-8") for r in a.runs]
+        except OSError as e:
+            print(f"FAIL cannot read run: {e}")
+            return 1
+        res = probe(texts, a.question, a.own, a.competitor)
+        print(f"Runs: {res['runs']}, runs that searched: {res['runs_with_search']}")
+        if res["runs_with_search"] == 0:
+            print("No WebSearch calls found. Nothing to conclude; the engine may have answered from memory, or the output format changed.")
+            return 0
+        if a.question:
+            print(f"First search already had brands the question did not: {res['first_search_added_brands']} of {res['runs_with_search']}")
+            for b, n in res["brand_tally"].items():
+                print(f"  {b}: first search in {n} run(s)")
+        if a.own:
+            print(f"Your brand '{a.own}' appears in the searches of {res['own_in_searches']} of {res['runs_with_search']} run(s)")
+        for c, n in res["competitors_in_searches"].items():
+            print(f"Competitor '{c}' appears in the searches of {n} of {res['runs_with_search']} run(s)")
+        for i, r in enumerate(res["per_run"], 1):
+            print(f"Run {i} first search: {r['first']}")
+        print("Fetched pages:")
+        for u in res["fetches"] or ["none"]:
+            print(f"  {u}")
+        return 0
     if a.cmd == "queries":
         rows = queries(Path(a.run).read_text(encoding="utf-8"), a.question)
         for row in rows:

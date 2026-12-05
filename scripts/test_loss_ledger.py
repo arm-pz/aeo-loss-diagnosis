@@ -86,6 +86,49 @@ class Tests(unittest.TestCase):
         self.assertIn("Gusto", rows[0]["possible_brands"])
         self.assertIn("Rippling", rows[0]["possible_brands"])
 
+    def _run(self, *calls):
+        evs = []
+        for name, key, val in calls:
+            evs.append(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name, "input": {key: val}}]}}))
+        evs.append(json.dumps({"type": "result", "result": "answer mentions query: noise"}))
+        return "\n".join(evs)
+
+    def test_run_summary_uses_tool_calls_only(self):
+        r = ll.run_summary(self._run(("WebSearch", "query", "best payroll 2026 Gusto vs Rippling"),
+                                     ("WebFetch", "url", "https://a.example/x")), "best payroll for a 10 person company")
+        self.assertEqual(r["first"], "best payroll 2026 Gusto vs Rippling")
+        self.assertEqual(r["first_brands"], ["Gusto", "Rippling"])
+        self.assertEqual(r["fetches"], ["https://a.example/x"])
+
+    def test_probe_counts_runs_and_flags_own_and_competitors(self):
+        q = "best payroll for a 10 person company"
+        a = self._run(("WebSearch", "query", "best payroll 2026 Gusto vs Rippling"))
+        b = self._run(("WebSearch", "query", "payroll small business Gusto pricing"), ("WebFetch", "url", "https://b.example/y"))
+        c = self._run()  # answered without searching
+        res = ll.probe([a, b, c], q, own="Acme", competitors=["Gusto", "Rippling"])
+        self.assertEqual((res["runs"], res["runs_with_search"]), (3, 2))
+        self.assertEqual(res["first_search_added_brands"], 2)
+        self.assertEqual(res["brand_tally"]["Gusto"], 2)
+        self.assertEqual(res["own_in_searches"], 0)
+        self.assertEqual(res["competitors_in_searches"], {"Gusto": 2, "Rippling": 1})
+        self.assertEqual(res["fetches"], ["https://b.example/y"])
+
+    def test_capture_command_is_read_only_and_quoted(self):
+        cmd = ll.capture_command("best payroll for a 10 person company's owner", "run1.jsonl")
+        self.assertIn("--allowedTools WebSearch,WebFetch", cmd)
+        self.assertIn("--strict-mcp-config", cmd)
+        self.assertIn("--setting-sources project", cmd)
+        self.assertTrue(cmd.endswith("> run1.jsonl"))
+        import shlex
+        self.assertEqual(shlex.split(cmd.split(" > ")[0])[2], "best payroll for a 10 person company's owner")
+
+    def test_cli_probe_no_search_and_missing_file(self):
+        with tempfile.TemporaryDirectory() as t:
+            f = Path(t) / "r.jsonl"; f.write_text(self._run())
+            self.assertEqual(ll.main(["probe", str(f), "--question", "x"]), 0)
+            self.assertEqual(ll.main(["probe", str(Path(t) / "nope.jsonl")]), 1)
+            self.assertEqual(ll.main(["command", "x"]), 0)
+
     def test_cli_render_and_fail_exit(self):
         with tempfile.TemporaryDirectory() as t:
             good = Path(t) / "g.json"; good.write_text(json.dumps(EXAMPLE))
