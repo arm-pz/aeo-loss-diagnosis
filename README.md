@@ -6,6 +6,8 @@ An agent skill that explains why ChatGPT, Claude, Gemini and Perplexity recommen
 npx skills add arm-pz/aeo-loss-diagnosis
 ```
 
+Also on ClawHub: https://clawhub.ai/arm-pz/skills/aeo-loss-diagnosis
+
 Or copy this folder into your agent's skills directory (`~/.claude/skills/`, `.agents/skills/`, `.cursor/skills/`). It needs `python3` (standard library only).
 
 Check it loaded: the skill `aeo-loss-diagnosis` appears in your agent's skill list.
