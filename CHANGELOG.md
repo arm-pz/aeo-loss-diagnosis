@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-28)
 
 - Added step 9, citation outreach, with `scripts/citations.py`: `overlap` ranks cited pages by how many questions cite them across repeated runs and gives every rejected page a reason; `outreach` writes a sheet with contact, section and draft pitch; `compare` reports what changed between two citation logs. It never fetches pages or sends anything.
 - Added `references/citation-outreach.md`, `examples/citations.example.json`, 15 tests, 3 evals and 2 trigger cases. Idea from a post by CrowdReply (@CrowdReply_io).
